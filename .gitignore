@@ -1,6 +1,21 @@
 # Local .terraform directories
 .terraform/
 
+# Dataset files
+data/raw/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# IDE
+.vscode/
+.idea/
+
 # .tfstate files
 *.tfstate
 *.tfstate.*
