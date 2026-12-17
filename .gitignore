@@ -1,8 +1,12 @@
 # Local .terraform directories
 .terraform/
 
-# Dataset files
+# Dataset files & training artifacts
 data/raw/
+data/processed/
+checkpoints/
+outputs/
+runs/
 
 # Python
 __pycache__/

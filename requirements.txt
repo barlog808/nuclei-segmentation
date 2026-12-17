@@ -1,0 +1,21 @@
+# Core scientific stack
+numpy
+pandas
+pyarrow
+pillow
+matplotlib
+scipy
+tqdm
+
+# Machine Learning & Image Processing
+scikit-learn
+scikit-image
+joblib
+
+# Deep Learning (install with CUDA index via uv/pip if needed)
+torch
+torchvision
+
+# Notebooks
+jupyter
+ipykernel
