@@ -440,6 +440,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ckpt-dir", type=Path, default=CHECKPOINTS_DIR)
     parser.add_argument("--pca-var", type=float, default=0.95)
     parser.add_argument("--nystroem-components", type=int, default=1500)
+    parser.add_argument(
+        "--refit-train-val",
+        action="store_true",
+        help="After selecting best model on Fold 2, refit final binary & 5-class SVMs on Fold 1 + Fold 2 before Test Fold 3",
+    )
     return parser.parse_args()
 
 
@@ -557,6 +562,14 @@ def main() -> None:
     assert best_model is not None
     print(f"\nSelected best binary model: {best_name} (threshold={best_thresh:+.2f})")
 
+    if args.refit_train_val:
+        X_train_full = np.concatenate([X_train, X_val], axis=0)
+        y_bin_full = np.concatenate([y_bin_train, y_bin_val], axis=0)
+        print(f"Refitting selected binary model on Fold 1 + Fold 2 ({X_train_full.shape[0]} nuclei)...")
+        t0 = time.perf_counter()
+        best_model.fit(X_train_full, y_bin_full)
+        print(f"  Refit done in {time.perf_counter() - t0:.1f}s")
+
     # Evaluate best binary model on Test Fold 3 (Oracle GT)
     test_scores = best_model.decision_function(X_test)
     test_preds = (test_scores >= best_thresh).astype(np.int32)
@@ -594,7 +607,9 @@ def main() -> None:
         ("rbf", Nystroem(kernel="rbf", gamma=0.02, n_components=args.nystroem_components, random_state=SEED)),
         ("svm", LinearSVC(C=1.0, class_weight="balanced", random_state=SEED, max_iter=5000)),
     ])
-    mc_model.fit(X_train, y_mc_train)
+    mc_X_fit = np.concatenate([X_train, X_val], axis=0) if args.refit_train_val else X_train
+    mc_y_fit = np.concatenate([y_mc_train, y_mc_val], axis=0) if args.refit_train_val else y_mc_train
+    mc_model.fit(mc_X_fit, mc_y_fit)
     mc_fit_s = time.perf_counter() - t0
     mc_test_preds = mc_model.predict(X_test)
     mc_report = classification_report(

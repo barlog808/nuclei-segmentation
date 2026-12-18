@@ -117,14 +117,46 @@ def save_grid_heatmap(
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Tune StarDist NMS thresholds on Fold 2 and evaluate Fold 3")
+    parser = argparse.ArgumentParser(description="Tune StarDist NMS thresholds on Val and evaluate Fold 3")
     parser.add_argument("--checkpoint", type=Path, default=CHECKPOINTS_DIR / "stardist_best.pt")
     parser.add_argument("--val-fold", type=int, default=2)
+    parser.add_argument(
+        "--val-split-json",
+        type=Path,
+        default=None,
+        help="Optional val_split_indices.json produced by train.py --val-ratio for leak-free multi-fold val",
+    )
     parser.add_argument("--test-fold", type=int, default=3)
     parser.add_argument("--val-samples", type=int, default=600)
     parser.add_argument("--n-jobs", type=int, default=12)
     parser.add_argument("--out-dir", type=Path, default=OUTPUTS_DIR / "segmentation")
     return parser.parse_args()
+
+
+def _load_val_split_arrays(val_split_json: Path, max_samples: int) -> tuple[np.ndarray, np.ndarray]:
+    with open(val_split_json, encoding="utf-8") as f:
+        info = json.load(f)
+    folds = info["train_folds"]
+    val_indices = info["val_indices"]
+    if len(val_indices) > max_samples:
+        pick = np.linspace(0, len(val_indices) - 1, max_samples, dtype=int)
+        val_indices = [val_indices[i] for i in pick]
+
+    # Map concatenated global index -> (fold, local_idx)
+    imgs_by_fold = [np.load(PROCESSED_DATA_DIR / f"fold{fid}" / "images.npy", mmap_mode="r") for fid in folds]
+    insts_by_fold = [np.load(PROCESSED_DATA_DIR / f"fold{fid}" / "instances.npy", mmap_mode="r") for fid in folds]
+    offsets = np.cumsum([0] + [len(a) for a in imgs_by_fold])
+
+    n = len(val_indices)
+    h, w = imgs_by_fold[0].shape[1], imgs_by_fold[0].shape[2]
+    val_imgs = np.empty((n, h, w, 3), dtype=np.uint8)
+    val_gts = np.empty((n, h, w), dtype=np.uint16)
+    for out_i, g_idx in enumerate(val_indices):
+        f_pos = int(np.searchsorted(offsets, g_idx, side="right") - 1)
+        loc = g_idx - int(offsets[f_pos])
+        val_imgs[out_i] = imgs_by_fold[f_pos][loc]
+        val_gts[out_i] = insts_by_fold[f_pos][loc]
+    return val_imgs, val_gts
 
 
 def main() -> None:
@@ -139,17 +171,23 @@ def main() -> None:
     model.eval()
     print(f"Loaded {args.checkpoint} (epoch {ckpt['epoch']}) on {device}")
 
-    # 1. Grid search on evenly spaced validation patches
-    val_dir = PROCESSED_DATA_DIR / f"fold{args.val_fold}"
-    val_images = np.load(val_dir / "images.npy", mmap_mode="r")
-    val_instances = np.load(val_dir / "instances.npy", mmap_mode="r")
-    n_val = len(val_images)
-    val_indices = np.linspace(0, n_val - 1, min(args.val_samples, n_val), dtype=int)
-
+    # 1. Grid search on validation patches
     t0 = time.perf_counter()
-    val_probs, val_dists = predict_fold_raw(model, val_images, val_indices, device=device)
-    val_gts = np.asarray(val_instances[val_indices])
-    print(f"Val inference on {len(val_indices)} patches done in {time.perf_counter() - t0:.1f}s")
+    if args.val_split_json is not None and args.val_split_json.exists():
+        val_imgs_arr, val_gts = _load_val_split_arrays(args.val_split_json, args.val_samples)
+        val_indices = np.arange(len(val_imgs_arr))
+        val_probs, val_dists = predict_fold_raw(model, val_imgs_arr, val_indices, device=device)
+        del val_imgs_arr
+        print(f"Val inference on {len(val_indices)} internal-val patches ({args.val_split_json.name}) done in {time.perf_counter() - t0:.1f}s")
+    else:
+        val_dir = PROCESSED_DATA_DIR / f"fold{args.val_fold}"
+        val_images = np.load(val_dir / "images.npy", mmap_mode="r")
+        val_instances = np.load(val_dir / "instances.npy", mmap_mode="r")
+        n_val = len(val_images)
+        val_indices = np.linspace(0, n_val - 1, min(args.val_samples, n_val), dtype=int)
+        val_probs, val_dists = predict_fold_raw(model, val_images, val_indices, device=device)
+        val_gts = np.asarray(val_instances[val_indices])
+        print(f"Val inference on {len(val_indices)} patches (Fold {args.val_fold}) done in {time.perf_counter() - t0:.1f}s")
 
     prob_grid = [0.30, 0.35, 0.40, 0.45, 0.50, 0.55]
     nms_grid = [0.25, 0.30, 0.35, 0.40, 0.45]

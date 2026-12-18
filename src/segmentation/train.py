@@ -57,6 +57,26 @@ def make_subset(dataset: PanNukeStarDistDataset, max_samples: int | None):
     return Subset(dataset, list(range(max_samples)))
 
 
+def build_internal_val_split(
+    train_folds: list[int],
+    val_ratio: float,
+    seed: int,
+    n_rays: int,
+) -> tuple[Subset, Subset, list[int]]:
+    """Deterministically split `train_folds` into (1-val_ratio) train and val_ratio val."""
+    full_train_aug = PanNukeStarDistDataset(train_folds, PROCESSED_DATA_DIR, n_rays=n_rays, augment=True)
+    full_val_clean = PanNukeStarDistDataset(
+        train_folds, PROCESSED_DATA_DIR, n_rays=n_rays, augment=False, return_instance_map=True
+    )
+    n_total = len(full_train_aug)
+    rng = np.random.default_rng(seed)
+    perm = rng.permutation(n_total)
+    n_val = max(1, int(round(n_total * val_ratio)))
+    val_idx = sorted(perm[:n_val].tolist())
+    train_idx = sorted(perm[n_val:].tolist())
+    return Subset(full_train_aug, train_idx), Subset(full_val_clean, val_idx), val_idx
+
+
 def train_one_epoch(
     model: StarDistUNet,
     loader: DataLoader,
@@ -250,6 +270,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--train-folds", type=int, nargs="+", default=list(DEFAULT_TRAIN_FOLDS))
     parser.add_argument("--val-folds", type=int, nargs="+", default=list(DEFAULT_VAL_FOLDS))
     parser.add_argument("--test-folds", type=int, nargs="+", default=list(DEFAULT_TEST_FOLDS))
+    parser.add_argument(
+        "--val-ratio",
+        type=float,
+        default=0.0,
+        help="If > 0 (e.g. 0.10 with --train-folds 1 2), carve an internal val split from train-folds instead of using --val-folds",
+    )
+    parser.add_argument(
+        "--resume",
+        type=Path,
+        default=None,
+        help="Path to an existing StarDist checkpoint to initialize weights from (warm restart / fine-tuning)",
+    )
     parser.add_argument("--epochs", type=int, default=40)
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--lr", type=float, default=1e-3)
@@ -277,21 +309,33 @@ def main() -> None:
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_amp = device.type == "cuda"
-    print(f"Device: {device} (AMP={use_amp}) | Train={args.train_folds} Val={args.val_folds} Test={args.test_folds}")
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     args.checkpoint.parent.mkdir(parents=True, exist_ok=True)
 
-    train_ds = make_subset(
-        PanNukeStarDistDataset(args.train_folds, PROCESSED_DATA_DIR, n_rays=args.n_rays, augment=True),
-        args.max_train_samples,
-    )
-    val_ds = make_subset(
-        PanNukeStarDistDataset(
-            args.val_folds, PROCESSED_DATA_DIR, n_rays=args.n_rays, augment=False, return_instance_map=True
-        ),
-        args.max_val_samples,
-    )
+    if args.val_ratio > 0.0:
+        train_base, val_base, val_idx = build_internal_val_split(
+            args.train_folds, args.val_ratio, args.seed, args.n_rays
+        )
+        train_ds = make_subset(train_base, args.max_train_samples)
+        val_ds = make_subset(val_base, args.max_val_samples)
+        with open(args.out_dir / "val_split_indices.json", "w", encoding="utf-8") as f:
+            json.dump({"train_folds": args.train_folds, "val_ratio": args.val_ratio, "seed": args.seed, "val_indices": val_idx}, f)
+        split_desc = f"Train={args.train_folds} (1-{args.val_ratio:.2f}) InternalVal={args.val_ratio:.2f} Test={args.test_folds}"
+    else:
+        train_ds = make_subset(
+            PanNukeStarDistDataset(args.train_folds, PROCESSED_DATA_DIR, n_rays=args.n_rays, augment=True),
+            args.max_train_samples,
+        )
+        val_ds = make_subset(
+            PanNukeStarDistDataset(
+                args.val_folds, PROCESSED_DATA_DIR, n_rays=args.n_rays, augment=False, return_instance_map=True
+            ),
+            args.max_val_samples,
+        )
+        split_desc = f"Train={args.train_folds} Val={args.val_folds} Test={args.test_folds}"
+
+    print(f"Device: {device} (AMP={use_amp}) | {split_desc}")
     test_ds = make_subset(
         PanNukeStarDistDataset(
             args.test_folds, PROCESSED_DATA_DIR, n_rays=args.n_rays, augment=False, return_instance_map=True
@@ -310,6 +354,14 @@ def main() -> None:
     test_loader = DataLoader(test_ds, shuffle=False, **loader_kwargs)
 
     model = StarDistUNet(n_rays=args.n_rays, base_channels=args.base_channels).to(device)
+    if args.resume is not None:
+        if not args.resume.exists():
+            raise FileNotFoundError(f"Resume checkpoint not found: {args.resume}")
+        resume_ckpt = torch.load(args.resume, map_location=device, weights_only=True)
+        model.load_state_dict(resume_ckpt["model_state_dict"])
+        prev_ep = resume_ckpt.get("epoch", "?")
+        print(f"Resumed model weights from {args.resume} (previous epoch {prev_ep}) -> fine-tuning for {args.epochs} epochs at lr={args.lr:.1e}")
+
     criterion = StarDistLoss(dist_weight=args.dist_weight)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs, eta_min=1e-5)
