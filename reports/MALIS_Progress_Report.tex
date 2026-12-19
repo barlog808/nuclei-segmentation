@@ -1,0 +1,166 @@
+\documentclass[11pt,a4paper]{article}
+
+% Font (exact match to Project Proposal — compile with XeLaTeX or LuaLaTeX)
+\usepackage{fontspec}
+\setmainfont{Calibri}
+
+% Language
+\usepackage[english]{babel}
+
+% Page layout (exact match to Project Proposal)
+\usepackage{geometry}
+\geometry{
+    top=2.5cm,
+    bottom=2.5cm,
+    left=2.5cm,
+    right=2.5cm
+}
+
+% Formatting (exact match to Project Proposal)
+\usepackage{enumitem}
+\usepackage{parskip}
+\usepackage{titlesec}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{caption}
+\usepackage{hyperref}
+
+\hypersetup{colorlinks=true, linkcolor=black, urlcolor=black, citecolor=black}
+\captionsetup{font=small, labelfont=bf, skip=4pt}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{8pt}
+
+% Section formatting
+\titleformat{\section}{\large\bfseries}{}{0em}{}
+\titleformat{\subsection}{\normalsize\bfseries}{}{0em}{}
+
+% Document
+\begin{document}
+
+\begin{center}
+    {\LARGE \textbf{Progress Report}}\\[0.3cm]
+    {\large \textbf{Automated 2D Instance Segmentation and Classification of Tumor Nuclei in Histopathology Images}}
+\end{center}
+
+\vspace{0.3cm}
+
+\textbf{Team Members:} Edouard Kurkjian, Guiseppe Spathis\\
+\textbf{Repository:} \url{https://github.com/barlog808/nuclei-segmentation}
+
+\section{Motivation}
+
+In oncology, grading a tumor requires pathologists to locate and count cell nuclei in H\&E stained slides. Nuclei appear dark purple and the background tissue appears pink. Doing this by hand is slow and difficult when cells are densely packed or touching.
+
+Our goal is to build a fast automated pipeline that separates individual nuclei and identifies tumor nuclei on a local laptop GPU. Since our initial proposal, exploring the data led us to make a few clear upgrades so we can both segment and classify tumor nuclei, summarized in Table~\ref{tab:evolution}.
+
+\begin{table}[h]
+\centering
+\caption{Main changes since the initial proposal.}
+\label{tab:evolution}
+\footnotesize
+\begin{tabular}{@{}p{0.15\linewidth} p{0.25\linewidth} p{0.31\linewidth} p{0.23\linewidth}@{}}
+\toprule
+\textbf{Component} & \textbf{Initial Proposal} & \textbf{Current Implementation} & \textbf{Reason} \\
+\midrule
+Dataset & MoNuSeg, 30 large binary slides & PanNuke, 7,901 patches of 256$\times$256, 19 organs & Pre-patched and includes 5 cell-type labels. \\
+Baseline & K-Means on RGB pixels & MiniBatchKMeans + connected components & Benchmarks simple clustering against the CNN. \\
+Segmentation & Binary U-Net + sliding window & StarDist Residual U-Net, 32 rays + NMS & Separates touching nuclei cleanly. \\
+Classification & Not included & 51 Pathomics features + PCA + RBF SVM & Classifies tumor vs.\ non-tumor nuclei. \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Method}
+
+\subsection{Dataset and Preprocessing}
+We use the PanNuke dataset~\cite{gamper2020pannuke}, which contains 7,901 RGB patches of size 256$\times$256 across 19 organs and 189,744 annotated nuclei. Every nucleus has its own mask and belongs to one of five classes: Neoplastic, Connective, Inflammatory, Epithelial, or Dead.
+
+We converted the raw Parquet files into compact NumPy arrays for fast training. We strictly follow the official three-fold split with no data leakage: Fold~1 for training with 2,656 patches, Fold~2 for validation with 2,523 patches, and Fold~3 for testing with 2,722 patches.
+
+\subsection{Block 1: Instance Segmentation}
+First, we built the K-Means baseline from our proposal by clustering RGB pixels into two groups, keeping the darker cluster as nuclei, and separating objects with connected components.
+
+Because K-Means merges touching cells, our main model is a Residual U-Net~\cite{ronneberger2015unet} inspired by StarDist~\cite{schmidt2018stardist} trained for 35 epochs on an RTX 3060 laptop GPU. It predicts each nucleus center probability and 32 border distances, then uses Non-Maximum Suppression to remove overlapping polygons.
+
+\subsection{Block 2: Pathomics Features, PCA, and SVM}
+For each segmented nucleus, we extract 51 Pathomics features describing its shape, RGB and H\&E stain intensity~\cite{ruifrok2001quantification}, the tissue ring around the nucleus, chromatin texture, and local crowding.
+
+We standardize these features, reduce them to 17 dimensions with PCA to keep 95\% of the variance, and train a balanced RBF-kernel SVM using Nystroem approximation so it scales to all 63,023 training nuclei. Our main goal is binary tumor classification, and we also test the harder 5-class setting.
+
+\section{Preliminary Experiments and Error Analysis}
+
+\begin{table}[h]
+\centering
+\caption{Block 1 segmentation results on Test Fold~3.}
+\label{tab:seg}
+\footnotesize
+\begin{tabular}{@{}lrrrrrrr@{}}
+\toprule
+\textbf{Segmentation Model} & \textbf{Dice} & \textbf{Prec.} & \textbf{Recall} & \textbf{F1@0.5} & \textbf{SQ} & \textbf{bPQ} & \textbf{Speed} \\
+\midrule
+K-Means RGB Baseline & 0.5147 & 0.0812 & 0.2275 & 0.1197 & 0.7353 & 0.0880 & 56.6\,ms \\
+StarDist U-Net, default thresholds & 0.8373 & 0.8594 & 0.7720 & 0.8134 & 0.8185 & 0.6658 & 15\,ms \\
+\textbf{StarDist U-Net, tuned thresholds} & \textbf{0.8389} & \textbf{0.8447} & \textbf{0.7951} & \textbf{0.8191} & \textbf{0.8158} & \textbf{0.6682} & \textbf{15\,ms} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+As expected, K-Means gets a rough pixel Dice of 0.515 but fails at instance segmentation with a bPQ of 0.088, because touching cells merge and dark background pixels create false positives.
+
+Our StarDist U-Net trained from scratch on Fold~1 reaches a bPQ of 0.6658 with no overfitting, as shown in Figure~\ref{fig:curves}. Tuning the probability and NMS thresholds on Fold~2 raises Test Recall from 0.772 to 0.795 and bPQ to 0.6682, which matches published HoVer-Net results~\cite{graham2019hover} at 15\,ms per patch.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.84\linewidth]{figures/training_curves.png}
+\caption{StarDist training and validation loss on the left, and validation instance metrics on the right.}
+\label{fig:curves}
+\end{figure}
+
+On Fold~2, the RBF SVM outperforms the linear SVM by over 8 points in ROC-AUC, reaching 0.892 versus 0.808. On Test Fold~3, the full End-to-End pipeline reaches 82.2\% accuracy, 0.799 F1, 0.902 ROC-AUC, a binary PQ of 0.550, and a 5-class mPQ of 0.406, as shown in Figure~\ref{fig:e2e}.
+
+\subsection{Error Analysis}
+\begin{itemize}[leftmargin=*]
+    \item \textbf{Threshold tuning:} Lowering the StarDist cutoff from 0.50 to 0.45 recovered faint and border nuclei, adding 2.3 points of Recall.
+    \item \textbf{End-to-End vs.\ Oracle:} End-to-End F1 is slightly higher than Oracle GT because nuclei missed by StarDist are mostly tiny or blurry edge fragments that are also hardest to classify.
+    \item \textbf{Organ differences:} Binary ROC-AUC is above 0.85 on 17 of the 19 organs, peaking on Bladder at 0.955 and Ovarian at 0.947, while Kidney and Lung are lower due to stain variation.
+    \item \textbf{5-class limits:} Rare Dead nuclei make up only 1.5\% of the data and get a low F1 of 0.371, while some Connective and Epithelial nuclei are confused with Neoplastic.
+\end{itemize}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.88\linewidth]{figures/end_to_end_showcase_2rows.png}
+\caption{End-to-End results on two unseen Fold~3 patches: H\&E image, ground truth with red for tumor and blue for non-tumor, StarDist instances, and final predicted classes.}
+\label{fig:e2e}
+\end{figure}
+
+\section{Next Steps}
+
+\begin{enumerate}[leftmargin=*]
+    \item \textbf{Train on Fold~1 and Fold~2:} Fine-tune StarDist on 4,661 patches using our resume script and retrain PCA + SVM on all 122,710 nuclei from Folds~1 and~2, keeping Fold~3 strictly for testing.
+    \item \textbf{3-Fold Cross-Validation:} Rotate all three folds to report mean and standard deviation across the whole dataset.
+    \item \textbf{Stain Normalization and Ablations:} Test H\&E stain normalization for Kidney and Lung, compare our SVM against a small MLP or boosted trees, and run a Pathomics feature ablation.
+\end{enumerate}
+
+\section{Contributions}
+
+\begin{itemize}[leftmargin=*]
+    \item \textbf{Edouard Kurkjian:} Carried out the entire technical work and experiments, including PanNuke preprocessing, K-Means baseline, StarDist U-Net training, NMS tuning, Pathomics extraction, PCA + SVM evaluation, error analysis, and report writing.
+    \item \textbf{Giuseppe Spathis:} PhD student at Inria who provided detailed feedback, guided the choice of directions to explore, validated the overall pipeline, and advised running the initial K-Means comparison to clearly justify the shift to the StarDist U-Net approach.
+\end{itemize}
+
+\section{AI Tool Usage Disclosure}
+
+In accordance with the MALIS course policy, we report all AI tool usage. ChatGPT was used during initial exploration to draft the first loading cell of our exploration notebook. Google Antigravity was used as a coding and writing assistant to structure the Python codebase, debug half-precision NMS and parallel extraction, and help format this report.
+
+\begin{thebibliography}{5}
+\footnotesize
+\setlength{\itemsep}{1pt}
+\bibitem{gamper2020pannuke} J.~Gamper et al., ``PanNuke Dataset Extension, Insights and Baselines,'' \textit{arXiv:2003.10778}, 2020.
+\bibitem{schmidt2018stardist} U.~Schmidt et al., ``Cell Detection with Star-Convex Polygons,'' \textit{MICCAI}, 2018.
+\bibitem{ronneberger2015unet} O.~Ronneberger et al., ``U-Net: Convolutional Networks for Biomedical Image Segmentation,'' \textit{MICCAI}, 2015.
+\bibitem{ruifrok2001quantification} A.~C.~Ruifrok and D.~A.~Johnston, ``Quantification of Histochemical Staining by Color Deconvolution,'' \textit{AQCH}, 2001.
+\bibitem{graham2019hover} S.~Graham et al., ``HoVer-Net: Simultaneous Segmentation and Classification of Nuclei in Multi-Tissue Histology Images,'' \textit{MedIA}, 2019.
+\end{thebibliography}
+
+\end{document}
