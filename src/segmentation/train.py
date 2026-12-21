@@ -62,11 +62,30 @@ def build_internal_val_split(
     val_ratio: float,
     seed: int,
     n_rays: int,
+    cache_targets: bool = False,
+    cache_jobs: int = 8,
 ) -> tuple[Subset, Subset, list[int]]:
     """Deterministically split `train_folds` into (1-val_ratio) train and val_ratio val."""
-    full_train_aug = PanNukeStarDistDataset(train_folds, PROCESSED_DATA_DIR, n_rays=n_rays, augment=True)
+    full_train_aug = PanNukeStarDistDataset(
+        train_folds,
+        PROCESSED_DATA_DIR,
+        n_rays=n_rays,
+        augment=True,
+        cache_targets=cache_targets,
+        cache_jobs=cache_jobs,
+    )
+    shared_cache = (
+        (full_train_aug._cached_probs, full_train_aug._cached_dists)
+        if cache_targets
+        else None
+    )
     full_val_clean = PanNukeStarDistDataset(
-        train_folds, PROCESSED_DATA_DIR, n_rays=n_rays, augment=False, return_instance_map=True
+        train_folds,
+        PROCESSED_DATA_DIR,
+        n_rays=n_rays,
+        augment=False,
+        return_instance_map=True,
+        precomputed_cache=shared_cache,
     )
     n_total = len(full_train_aug)
     rng = np.random.default_rng(seed)
@@ -280,7 +299,12 @@ def parse_args() -> argparse.Namespace:
         "--resume",
         type=Path,
         default=None,
-        help="Path to an existing StarDist checkpoint to initialize weights from (warm restart / fine-tuning)",
+        help="Path to an existing StarDist checkpoint to initialize weights from (continued training / warm restart)",
+    )
+    parser.add_argument(
+        "--cache-targets",
+        action="store_true",
+        help="Precompute (prob, dist) in float16 RAM once (~22 GB for Fold 1+2) for 10x faster epochs on High-RAM / Colab Pro",
     )
     parser.add_argument("--epochs", type=int, default=40)
     parser.add_argument("--batch-size", type=int, default=16)
@@ -315,7 +339,12 @@ def main() -> None:
 
     if args.val_ratio > 0.0:
         train_base, val_base, val_idx = build_internal_val_split(
-            args.train_folds, args.val_ratio, args.seed, args.n_rays
+            args.train_folds,
+            args.val_ratio,
+            args.seed,
+            args.n_rays,
+            cache_targets=args.cache_targets,
+            cache_jobs=max(args.num_workers, 4),
         )
         train_ds = make_subset(train_base, args.max_train_samples)
         val_ds = make_subset(val_base, args.max_val_samples)
@@ -324,12 +353,25 @@ def main() -> None:
         split_desc = f"Train={args.train_folds} (1-{args.val_ratio:.2f}) InternalVal={args.val_ratio:.2f} Test={args.test_folds}"
     else:
         train_ds = make_subset(
-            PanNukeStarDistDataset(args.train_folds, PROCESSED_DATA_DIR, n_rays=args.n_rays, augment=True),
+            PanNukeStarDistDataset(
+                args.train_folds,
+                PROCESSED_DATA_DIR,
+                n_rays=args.n_rays,
+                augment=True,
+                cache_targets=args.cache_targets,
+                cache_jobs=max(args.num_workers, 4),
+            ),
             args.max_train_samples,
         )
         val_ds = make_subset(
             PanNukeStarDistDataset(
-                args.val_folds, PROCESSED_DATA_DIR, n_rays=args.n_rays, augment=False, return_instance_map=True
+                args.val_folds,
+                PROCESSED_DATA_DIR,
+                n_rays=args.n_rays,
+                augment=False,
+                return_instance_map=True,
+                cache_targets=args.cache_targets,
+                cache_jobs=max(args.num_workers, 4),
             ),
             args.max_val_samples,
         )
