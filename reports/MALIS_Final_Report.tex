@@ -1,0 +1,270 @@
+\documentclass[11pt,a4paper]{article}
+
+% Font (exact match to Project Proposal & Progress Report — compile with XeLaTeX or LuaLaTeX)
+\usepackage{fontspec}
+\setmainfont{Calibri}
+
+% Language
+\usepackage[english]{babel}
+
+% Page layout (exact match to Project Proposal)
+\usepackage{geometry}
+\geometry{
+    top=2.5cm,
+    bottom=2.5cm,
+    left=2.5cm,
+    right=2.5cm
+}
+
+% Formatting
+\usepackage{enumitem}
+\usepackage{parskip}
+\usepackage{titlesec}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{caption}
+\usepackage{hyperref}
+
+\hypersetup{colorlinks=true, linkcolor=black, urlcolor=black, citecolor=black}
+\captionsetup{font=small, labelfont=bf, skip=4pt}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{8pt}
+
+% Section formatting
+\titleformat{\section}{\large\bfseries}{}{0em}{}
+\titleformat{\subsection}{\normalsize\bfseries}{}{0em}{}
+
+\begin{document}
+
+% ===== Title Block =====
+\begin{center}
+    {\LARGE \textbf{Final Project Report}}\\[0.3cm]
+    {\large \textbf{Automated 2D Instance Segmentation and Classification of Tumor Nuclei in Histopathology Images}}
+\end{center}
+
+\vspace{0.3cm}
+
+\textbf{Team Members:} Edouard Kurkjian, Giuseppe Spathis\\
+\textbf{Repository:} \url{https://github.com/barlog808/nuclei-segmentation}
+
+% ===== Abstract =====
+\section{Abstract}
+
+Automated detection and classification of tumor nuclei in H\&E histopathology slides is a core building block of computer-aided cancer grading. In this project, we design, implement, and evaluate a complete two-stage pipeline on the multi-organ PanNuke dataset across 7,901 patches and 189,744 nuclei.
+
+First, we benchmark an unsupervised K-Means RGB baseline against a custom PyTorch StarDist-inspired Residual U-Net trained to predict nucleus centers and 32 radial border distances. Second, we extract 51 interpretable Pathomics features per segmented nucleus and classify tumor versus non-tumor cells using PCA and a non-linear RBF-kernel SVM.
+
+On the strictly held-out PanNuke Fold~3 test set, our 120-epoch StarDist model reaches a Binary Panoptic Quality of 0.6855 compared to 0.0880 for K-Means. Combined with our Pathomics, PCA, and SVM classifier, the full End-to-End pipeline achieves 82.4\% accuracy, 0.8000 F1, and 0.9036 ROC-AUC on matched tumor nuclei, along with a 5-class Panoptic Quality of 0.4234.
+
+% ===== 1. Motivation =====
+\section{1. Motivation and Project Evolution}
+
+In oncology, grading a tumor requires pathologists to locate, separate, and count proliferating cell nuclei in tissue slides stained with Hematoxylin and Eosin. Hematoxylin stains DNA-rich nuclei dark purple, while eosin stains cytoplasm and surrounding stroma pink. Doing this by hand is slow, subjective, and error-prone when tumor cells are densely packed or touching.
+
+Our goal is to build a fast, reproducible machine learning pipeline that delineates individual nuclei and identifies tumor nuclei without requiring massive hospital clusters. Throughout the project, experimental findings guided several deliberate upgrades over our initial proposal, summarized in Table~\ref{tab:evolution}.
+
+\begin{table}[h]
+\centering
+\caption{Evolution of the project from the initial proposal to the final end-to-end system.}
+\label{tab:evolution}
+\footnotesize
+\begin{tabular}{@{}p{0.15\linewidth} p{0.24\linewidth} p{0.32\linewidth} p{0.23\linewidth}@{}}
+\toprule
+\textbf{Component} & \textbf{Initial Proposal} & \textbf{Final Implementation} & \textbf{Justification} \\
+\midrule
+Dataset & MoNuSeg, 30 large binary slides & PanNuke, 7,901 patches of 256$\times$256, 19 organs, 189,744 nuclei & Pre-patched, multi-patient, and adds 5 cell-type labels. \\
+Baseline & K-Means on RGB pixels & MiniBatchKMeans + connected components on Fold~3 & Quantifies why color clustering fails on touching cells. \\
+Segmentation & Binary U-Net + sliding window & StarDist Residual U-Net, 32 rays + polygon NMS, 120 epochs & Directly separates clustered nuclei without merging. \\
+Classification & Not included & 51 Pathomics features + PCA + Nystroem-RBF SVM & Identifies Neoplastic vs.\ Non-Neoplastic and 5 classes. \\
+Quality Audit & Not included & Blur, blood-artifact FP rate, 19-organ variance, and ablation & Verifies robustness and feature complementarity. \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% ===== 2. Dataset & Quality Audit =====
+\section{2. Dataset, Preprocessing, and Quality Audit}
+
+\subsection{2.1 PanNuke Structure and Leak-Free Split}
+We use the PanNuke dataset~\cite{gamper2020pannuke}, built from multi-center TCGA and hospital slides across 19 organs. It contains 7,901 RGB patches of size 256$\times$256 and 189,744 annotated nuclei. Every nucleus has an individual binary mask and one of five labels: Neoplastic at 40.8\%, Connective at 26.7\%, Inflammatory at 17.0\%, Epithelial at 14.0\%, and Dead at 1.5\%. About 4.3\% of patches contain zero nuclei, while dense patches contain up to 289 nuclei.
+
+To remove PNG decoding overhead during training, we convert the raw HuggingFace Parquet folds into memory-mappable NumPy arrays totaling 2.9\,GB. We strictly preserve the official fold boundaries so no test patches leak into training or threshold tuning. In our initial benchmark, Fold~1 is used for training, Fold~2 for validation, and Fold~3 for testing. In our final 120-epoch run on Google Colab Pro, we train on 90\% of Folds~1 and~2, reserve 10\% of Folds~1 and~2 as an internal validation split, and keep all 2,722 patches of Fold~3 strictly untouched for final testing.
+
+To accelerate 120-epoch training on High-RAM GPUs, we also implemented an optional RAM target cache that precomputes the StarDist targets once in half precision and applies exact 90-degree rotations and flips by permuting the 32 equiangular ray channels. We verified this optimization against fresh on-the-fly ray-marching across all 16 dihedral transformations with 0.00 maximum error.
+
+\subsection{2.2 Data Quality and Variability Audit}
+In medical imaging, model reliability depends strongly on dataset diversity and robustness to staining or acquisition artifacts such as out-of-focus blur and red blood cells. We audited all 7,901 PanNuke patches before finalizing our evaluation, shown in Figure~\ref{fig:qc}:
+
+\begin{itemize}[leftmargin=*]
+    \item \textbf{Sharpness and Blur Robustness:} We computed the Laplacian variance of every patch and grouped Test Fold~3 into four sharpness quartiles. StarDist achieves 0.6760 bPQ on the sharpest quartile and 0.6637 bPQ on the blurriest quartile, a drop of only 1.23 points, showing strong robustness to mild defocus.
+    \item \textbf{Blood Artifact Robustness:} Using an H\&E erythrocyte color detector for bright red eosin-dominant regions without purple hematoxylin, we checked whether StarDist hallucinates nuclei on blood. Across 62,745 predicted nuclei on Fold~3, only 110 false positives fall inside blood regions, representing 0.18\% of all predictions. Patches rich in blood actually reach 0.6844 bPQ versus 0.6589 on low-blood patches.
+    \item \textbf{Inter-Organ and Intra-Organ Variability:} Decomposing patch-level RGB color variance across all 19 organs reveals that 60.5\% to 81.7\% of total color variance occurs within each organ rather than between organs, reflecting strong multi-patient and multi-hospital stain diversity inside PanNuke.
+\end{itemize}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\linewidth]{final_figures/qc_blur_blood_variability.png}
+\caption{PanNuke quality and variability audit: segmentation stability across blur quartiles on the left, blood-artifact impact in the center, and nuclear density variability across all 19 organs on the right.}
+\label{fig:qc}
+\end{figure}
+
+% ===== 3. Methodology =====
+\section{3. Methodology}
+
+\subsection{3.1 Block 1: Instance Segmentation}
+\textbf{Unsupervised K-Means Baseline:} Following our proposal, each 256$\times$256 patch is flattened into RGB pixels and clustered into two groups with MiniBatchKMeans. The darker purple cluster is taken as foreground nuclei, and connected-component labeling separates objects while filtering noise smaller than 6 pixels.
+
+\textbf{StarDist-Inspired Residual U-Net:} Because plain binary masks merge touching nuclei, our main segmentation model is a custom 4-stage Residual U-Net~\cite{ronneberger2015unet} with 8.33M parameters inspired by StarDist~\cite{schmidt2018stardist}. For every pixel, the network has two output heads. The first head predicts the probability of being near a nucleus center, trained with binary cross-entropy against per-instance normalized Euclidean distance transforms. The second head predicts distances to the nucleus boundary along 32 evenly spaced rays, trained with a probability-weighted L1 loss.
+
+Training runs in mixed precision with AdamW, cosine learning-rate decay, random 90-degree rotations, flips, and mild H\&E color jitter. At inference, local probability peaks above a threshold propose 32-vertex star polygons, and greedy pixel-IoU Non-Maximum Suppression removes overlapping duplicates. On 100 real PanNuke patches, the ground-truth round-trip upper bound reaches 0.9837 Dice and 0.9583 bPQ, confirming the accuracy of our target generator and post-processor.
+
+\subsection{3.2 Block 2: Pathomics Features, PCA, and Kernel SVM}
+For every segmented nucleus, using only the raw RGB image and instance mask with zero class leakage, we extract 51 interpretable Pathomics features grouped into five families:
+\begin{itemize}[leftmargin=*]
+    \item \textbf{Morphology, 13 features:} Area, perimeter, equivalent diameter, major and minor axes, aspect ratio, eccentricity, solidity, extent, circularity, convex area, and Hu shape moments.
+    \item \textbf{Color and H\&E Stain, 18 features:} RGB mean, standard deviation, and quartiles, plus Hematoxylin and Eosin optical density statistics from Ruifrok--Johnston color deconvolution~\cite{ruifrok2001quantification}.
+    \item \textbf{Perinuclear Ring, 6 features:} RGB and H\&E statistics in a 4-pixel cytoplasmic halo around each nucleus, plus nuclear-to-cytoplasmic Hematoxylin contrast.
+    \item \textbf{Chromatin Texture, 8 features:} Rotation-invariant 16-level GLCM contrast, dissimilarity, homogeneity, energy, correlation, and ASM, plus intensity entropy and Sobel gradient magnitude.
+    \item \textbf{Local Spatial Context, 6 features:} Distance to the first and third nearest neighboring nuclei, local neighbor count within 30 and 60 pixels, and nucleus-to-neighbor area ratio.
+\end{itemize}
+
+Features are standardized and compressed with PCA, where 17 principal components preserve 95\% of the total variance. Because an exact RBF SVM scales cubically with sample size and is too slow on 122,710 nuclei, we use a balanced Nystroem RBF kernel approximation with 1,500 landmarks followed by a LinearSVC. Our primary task is binary tumor classification between Neoplastic and Non-Neoplastic nuclei, complemented by a 5-class PanNuke benchmark.
+
+% ===== 4. Experimental Results =====
+\section{4. Experimental Results}
+
+\subsection{4.1 Instance Segmentation Progression}
+We evaluate all segmentation models on held-out Test Fold~3 using Binary Dice, Precision, Recall, Detection Quality F1 at IoU 0.5, Segmentation Quality SQ, and Binary Panoptic Quality bPQ. Table~\ref{tab:seg} tracks our full progression from the K-Means baseline to our final 120-epoch model trained on Google Colab Pro.
+
+\begin{table}[h]
+\centering
+\caption{Block 1 instance segmentation progression on held-out PanNuke Test Fold~3, 2,722 patches.}
+\label{tab:seg}
+\footnotesize
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+\textbf{Model and Training Regime} & \textbf{Dice} & \textbf{Prec.} & \textbf{Recall} & \textbf{F1@0.5} & \textbf{SQ} & \textbf{bPQ} \\
+\midrule
+K-Means RGB Baseline, K=2 + CC & 0.5147 & 0.0812 & 0.2275 & 0.1197 & 0.7353 & 0.0880 \\
+StarDist U-Net --- Fold~1, 35 epochs, default & 0.8373 & 0.8594 & 0.7720 & 0.8134 & 0.8185 & 0.6658 \\
+StarDist U-Net --- Fold~1, 35 epochs, tuned & 0.8389 & 0.8447 & 0.7951 & 0.8191 & 0.8158 & 0.6682 \\
+StarDist U-Net --- Fold~1+2, continued 65 epochs & 0.8461 & 0.8500 & 0.7991 & 0.8237 & 0.8236 & 0.6784 \\
+\textbf{StarDist U-Net --- Fold~1+2, 120 epochs, tuned} & \textbf{0.8479} & \textbf{0.8517} & \textbf{0.8062} & \textbf{0.8284} & \textbf{0.8276} & \textbf{0.6855} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+K-Means reaches a rough Dice of 0.5147 but fails at separating instances with a bPQ of 0.0880, confirming that color clustering merges touching nuclei and produces heavy background false positives. Training StarDist from scratch on Fold~1 for 35 epochs jumps to 0.6682 bPQ. Continuing training on Folds~1 and~2 up to 65 cumulative epochs raises bPQ to 0.6784.
+
+Finally, training from scratch for 120 epochs on Folds~1 and~2 in Colab Pro reaches \textbf{0.6855 bPQ} with 0.8284 F1 and 0.8276 SQ, exceeding published ResNet-50 HoVer-Net benchmarks of around 0.66 bPQ on PanNuke~\cite{graham2019hover}. As shown in Figure~\ref{fig:curves120}, validation loss reaches its true plateau around epochs 65 to 75 before mild overfitting begins, confirming that our best-checkpoint selection captures the exact optimal regime. Figure~\ref{fig:grid120} shows the validation grid search selecting probability threshold 0.50 and NMS threshold 0.25.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.92\linewidth]{final_figures/training_curves_120ep.png}
+\caption{120-epoch StarDist training on Folds~1 and~2: training loss continues to decrease while validation loss plateaus near epoch 70, validating early best-checkpoint selection.}
+\label{fig:curves120}
+\end{figure}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.58\linewidth]{final_figures/threshold_grid_120ep.png}
+\caption{Validation bPQ grid search over probability and NMS thresholds for the 120-epoch StarDist model.}
+\label{fig:grid120}
+\end{figure}
+
+\subsection{4.2 Classification, Feature Ablation, and End-to-End Evaluation}
+On Fold~2 validation, our non-linear Nystroem-RBF SVM on all 63,023 Fold~1 nuclei outperforms a linear SVM by +8.4 points in ROC-AUC, reaching 0.8915 versus 0.8075, and beats a 20k-subsampled exact RBF SVM at 0.8815. Table~\ref{tab:cls} summarizes our Oracle GT and full End-to-End Test Fold~3 benchmarks.
+
+\begin{table}[h]
+\centering
+\caption{Block 2 classification and End-to-End results on held-out Test Fold~3.}
+\label{tab:cls}
+\footnotesize
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+\textbf{Evaluation Setting on Test Fold 3} & \textbf{Acc.} & \textbf{Prec.} & \textbf{Recall} & \textbf{F1} & \textbf{ROC-AUC} & \textbf{Panoptic PQ} \\
+\midrule
+Binary Oracle on GT masks, Fold~1 SVM & 81.1\% & 0.7713 & 0.7915 & 0.7813 & 0.8886 & --- \\
+Binary End-to-End, Fold~1 35ep + 63k SVM & 82.2\% & 0.7773 & 0.8209 & 0.7985 & 0.9016 & 0.5504 \\
+\textbf{Binary End-to-End, Fold~1+2 120ep + 122k SVM} & \textbf{82.4\%} & \textbf{0.7797} & \textbf{0.8213} & \textbf{0.8000} & \textbf{0.9036} & \textbf{0.5652} \\
+\midrule
+5-Class End-to-End, Fold~1 35ep + 63k SVM & 70.4\% & --- & --- & 0.6128 & --- & 0.4056 mPQ \\
+\textbf{5-Class End-to-End, Fold~1+2 120ep + 122k SVM} & \textbf{71.1\%} & --- & --- & \textbf{0.6225} & --- & \textbf{0.4234 mPQ} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Scaling both segmentation and SVM training to Folds~1 and~2 lifts End-to-End Mean Binary PQ from 0.5504 to \textbf{0.5652}, with 0.5591 on Neoplastic and 0.5713 on Non-Neoplastic, and lifts 5-class mPQ from 0.4056 to \textbf{0.4234} across all five classes: Neoplastic 0.554, Inflammatory 0.536, Epithelial 0.444, Connective 0.406, and Dead 0.178.
+
+To test whether all five Pathomics feature families are genuinely useful, we ran a single-family and Leave-One-Family-Out ablation study on Fold~3, shown in Figure~\ref{fig:ablation}. Every individual family alone plateaus between 0.711 and 0.777 ROC-AUC, while combining all 51 features jumps to 0.8862. Removing any single family hurts performance, with the 4-pixel Perinuclear Ring causing the largest drop at -2.72 points ROC-AUC and -3.20 points F1, followed by Chromatin Texture at -1.89 points and Spatial Context at -1.65 points.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.95\linewidth]{final_figures/pathomics_ablation.png}
+\caption{Pathomics 5-family ablation study on Test Fold~3: single-family performance alone on the left, and performance drop when each family is removed on the right.}
+\label{fig:ablation}
+\end{figure}
+
+Figure~\ref{fig:e2e} presents qualitative End-to-End predictions from our final 120-epoch system on four unseen Test Fold~3 patches, showing clean separation of dense tumor nests and small blue infiltrating lymphocytes or stromal cells.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.95\linewidth]{final_figures/end_to_end_showcase_120ep.png}
+\caption{Qualitative End-to-End results on four unseen PanNuke Fold~3 patches: raw H\&E patch, ground-truth binary mask with red for tumor and blue for non-tumor, StarDist predicted instances, and final StarDist + Pathomics + PCA-SVM classification.}
+\label{fig:e2e}
+\end{figure}
+
+% ===== 5. Error Analysis & Discussion =====
+\section{5. Error Analysis, Limitations, and Future Work}
+
+\begin{itemize}[leftmargin=*]
+    \item \textbf{End-to-End vs.\ Oracle Accuracy:} Matched End-to-End binary F1 at 0.8000 slightly exceeds Oracle GT at 0.7813 because the roughly 19\% of ground-truth nuclei missed by StarDist are disproportionately tiny, blurry, or truncated patch-border fragments that are also the hardest to classify.
+    \item \textbf{Organ-Level Variability:} As shown in Figure~\ref{fig:organs}, binary ROC-AUC exceeds 0.85 on 17 of the 19 PanNuke organs, peaking on Bladder at 0.955, Ovarian at 0.947, and Stomach at 0.939. Kidney at 0.723 and Lung at 0.781 remain more challenging due to stain and morphological heterogeneity, while Pancreatic shows high ROC-AUC at 0.898 but lower F1 at 0.483 due to a low 10.5\% tumor prevalence.
+    \item \textbf{5-Class Confusion Patterns:} The 5-class confusion matrix in Figure~\ref{fig:cm5} shows strong diagonals for Neoplastic and Inflammatory nuclei, but rare Dead nuclei at 1.5\% prevalence suffer low precision, and roughly 16\% of Connective and Epithelial nuclei are confused with Neoplastic when relying purely on local features.
+    \item \textbf{Future Work:} Promising next steps include evaluating zero-shot cross-dataset generalization on MoNuSeg, applying Macenko H\&E stain normalization to reduce cross-organ color shift on Kidney and Lung, completing full 3-fold rotation, and benchmarking gradient-boosted trees or a small MLP head on the 51 Pathomics features to further raise 5-class Macro-F1.
+\end{itemize}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.88\linewidth]{final_figures/per_tissue_binary.png}
+\caption{Binary tumor classification ROC-AUC and F1-score across all 19 PanNuke organs on Test Fold~3.}
+\label{fig:organs}
+\end{figure}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.60\linewidth]{final_figures/multiclass_oracle_cm.png}
+\caption{Normalized 5-class confusion matrix on Test Fold~3, highlighting the rare Dead class and Connective/Epithelial confusions with Neoplastic.}
+\label{fig:cm5}
+\end{figure}
+
+% ===== 6. Conclusion =====
+\section{6. Conclusion}
+
+We built and validated a complete, reproducible pipeline for 2D nuclei instance segmentation and tumor classification on PanNuke. Starting from an unsupervised K-Means baseline at 0.0880 bPQ, our custom PyTorch StarDist Residual U-Net reached 0.6855 bPQ on held-out Fold~3, and our 51-feature Pathomics, PCA, and RBF-SVM classifier reached 0.9036 ROC-AUC and 0.8000 F1 End-to-End. Our quality audit and feature ablation further confirmed robustness to blur and blood artifacts as well as strong complementarity across all five Pathomics families.
+
+% ===== Contributions =====
+\section{Contributions}
+
+\begin{itemize}[leftmargin=*]
+    \item \textbf{Edouard Kurkjian:} Carried out the entire technical work and experiments, including PanNuke preprocessing, K-Means baseline, StarDist U-Net training on local GPU and Google Colab Pro, RAM-cached D4 optimization, NMS tuning, Pathomics extraction, PCA + SVM evaluation, QC and ablation analyses, and report writing.
+    \item \textbf{Giuseppe Spathis:} PhD student at Inria who provided detailed feedback, guided the choice of directions to explore, validated the overall pipeline, advised running the initial K-Means comparison to justify the StarDist U-Net approach, and recommended extending training past the validation plateau as well as auditing blur, blood artifacts, and dataset variability.
+\end{itemize}
+
+% ===== AI Tool Usage Disclosure =====
+\section{AI Tool Usage Disclosure}
+
+In accordance with the MALIS course policy, we explicitly report all AI tool usage. ChatGPT was used during initial data exploration to draft the first loading cell of our exploration notebook. Google Antigravity was used as a coding and writing assistant to structure the Python codebase, debug half-precision NMS and parallel feature extraction, implement the RAM target caching and Colab runner, and help format our LaTeX reports. All methodological choices, training runs, and result verifications were conducted by Edouard Kurkjian.
+
+% ===== References =====
+\begin{thebibliography}{5}
+\footnotesize
+\setlength{\itemsep}{2pt}
+\bibitem{gamper2020pannuke} J.~Gamper et al., ``PanNuke Dataset Extension, Insights and Baselines,'' \textit{arXiv:2003.10778}, 2020.
+\bibitem{schmidt2018stardist} U.~Schmidt, M.~Weigert, C.~Broaddus, and G.~Myers, ``Cell Detection with Star-Convex Polygons,'' \textit{MICCAI}, 2018.
+\bibitem{ronneberger2015unet} O.~Ronneberger, P.~Fischer, and T.~Brox, ``U-Net: Convolutional Networks for Biomedical Image Segmentation,'' \textit{MICCAI}, 2015.
+\bibitem{ruifrok2001quantification} A.~C.~Ruifrok and D.~A.~Johnston, ``Quantification of Histochemical Staining by Color Deconvolution,'' \textit{Analytical and Quantitative Cytology and Histology}, 2001.
+\bibitem{graham2019hover} S.~Graham et al., ``HoVer-Net: Simultaneous Segmentation and Classification of Nuclei in Multi-Tissue Histology Images,'' \textit{Medical Image Analysis}, 2019.
+\end{thebibliography}
+
+\end{document}
