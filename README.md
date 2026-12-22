@@ -43,25 +43,31 @@ nuclei-segmentation/
 │   └── processed/                       # Memory-mappable .npy arrays per fold (gitignored, ~2.9 GB)
 ├── notebooks/
 │   ├── 01_explore_pannuke.ipynb         # Dataset anatomy, instance_map & class_map visualization
-│   └── 02_results_and_analysis.ipynb    # Full quantitative results, per-organ & PCA analysis
+│   ├── 02_results_and_analysis.ipynb    # Quantitative results, per-organ & PCA analysis
+│   └── 03_train_colab.ipynb             # Google Colab Pro runner (A100/L4, 120 epochs, Drive backup)
+├── reports/                             # Project Proposal, Progress Report (PDF & LaTeX), instructions
 ├── src/
 │   ├── config.py                        # Paths, class/tissue labels, split defaults, N_RAYS
 │   ├── data/
 │   │   ├── prepare_pannuke.py           # Parquet -> compact .npy (images, instances, classes, tissues)
 │   │   ├── stardist_targets.py          # Normalized EDT (prob) & vectorized 32-ray distances (dist)
-│   │   └── dataset.py                   # Memory-mapped PyTorch Dataset + D4 & H&E augmentations
+│   │   └── dataset.py                   # Memory-mapped PyTorch Dataset + RAM-cached exact D4 transforms
 │   ├── segmentation/
+│   │   ├── baseline_kmeans.py           # Unsupervised K-Means RGB clustering baseline
 │   │   ├── model.py                     # StarDistUNet (Residual U-Net, dual prob/dist heads)
 │   │   ├── losses.py                    # BCE(prob) + prob-weighted L1(dist)
 │   │   ├── postprocess.py               # Peak local max + polygon IoU NMS -> instance_map
 │   │   ├── metrics.py                   # Binary Dice, Precision/Recall/F1@0.5, DQ, SQ, PQ
-│   │   ├── train.py                     # Mixed-precision training, validation & test evaluation
-│   │   └── tune_thresholds.py           # Grid search (prob_thresh, nms_thresh) on Fold 2 + Fold 3 inference
+│   │   ├── train.py                     # Mixed-precision training (--resume, --val-ratio, --cache-targets)
+│   │   └── tune_thresholds.py           # Grid search (prob_thresh, nms_thresh) on Val + Fold 3 inference
 │   ├── pathomics/
 │   │   ├── features.py                  # 51-feature per-nucleus Pathomics extractor
 │   │   └── extract.py                   # Parallel extraction for GT folds and StarDist predictions
-│   └── classification/
-│       └── train_eval.py                # PCA + SVM model selection, Oracle & End-to-End evaluation
+│   ├── classification/
+│   │   ├── train_eval.py                # PCA + SVM model selection, Oracle & End-to-End evaluation
+│   │   └── ablation.py                  # 5-family Pathomics ablation (Single-family & LOFO)
+│   └── analysis/
+│       └── quality_audit.py             # Blur (Laplacian), blood-artifact FP rate & inter-organ variance
 ├── checkpoints/                         # Saved PyTorch & scikit-learn models (gitignored)
 ├── outputs/                             # Metrics JSONs, plots, predicted masks (gitignored)
 └── requirements.txt
@@ -102,15 +108,27 @@ Split: **Train = Fold 1** (2,656 patches), **Val = Fold 2** (2,523 patches), **T
 .venv/bin/python -m src.classification.train_eval
 ```
 
+### 5. Quality Control & Pathomics Ablation Analyses
+```bash
+# Audit blur (Laplacian variance), blood-artifact FP rate, and 19-organ RGB/density variance
+.venv/bin/python -m src.analysis.quality_audit --n-jobs 14
+
+# Run 5-family Pathomics ablation (Single-Family & Leave-One-Family-Out)
+.venv/bin/python -m src.classification.ablation --nystroem-components 1000
+```
+
 ---
 
 ## Results on Held-Out Test Set (PanNuke Fold 3 — 2,722 patches, 66,405 nuclei)
 
-### Block 1 — 2D Instance Segmentation (StarDist Residual U-Net)
-| Setting | Binary Dice | Precision | Recall | F1@0.5 (DQ) | SQ | **bPQ** |
+### Block 1 — 2D Instance Segmentation (Baseline vs. StarDist Residual U-Net)
+| Model / Training Setting | Binary Dice | Precision | Recall | F1@0.5 (DQ) | SQ | **bPQ** |
 |---|---:|---:|---:|---:|---:|---:|
-| Default thresholds (`prob=0.50, nms=0.35`) | 0.8373 | 0.8594 | 0.7720 | 0.8134 | 0.8185 | 0.6658 |
-| **Val-tuned (`prob=0.45, nms=0.25`)** | **0.8389** | 0.8447 | **0.7951** | **0.8191** | 0.8158 | **0.6682** |
+| K-Means RGB Baseline (`K=2` + connected components) | 0.5147 | 0.0812 | 0.2275 | 0.1197 | 0.7353 | 0.0880 |
+| StarDist U-Net — Fold 1, 35 ep (default `0.50 / 0.35`) | 0.8373 | 0.8594 | 0.7720 | 0.8134 | 0.8185 | 0.6658 |
+| StarDist U-Net — Fold 1, 35 ep (Val-tuned `0.45 / 0.25`) | 0.8389 | 0.8447 | 0.7951 | 0.8191 | 0.8158 | 0.6682 |
+| StarDist U-Net — Fold 1+2, continued 65 ep (default) | 0.8461 | 0.8500 | 0.7991 | 0.8237 | 0.8236 | 0.6784 |
+| **StarDist U-Net — Fold 1+2, 120 ep Colab Pro (tuned `0.50 / 0.25`)** | **0.8479** | **0.8517** | **0.8062** | **0.8284** | **0.8276** | **0.6855** |
 
 *(GT → StarDist targets → NMS round-trip upper bound on 100 patches: Dice = 0.9837, F1@0.5 = 0.9942, PQ = 0.9583.)*
 
@@ -123,17 +141,20 @@ Split: **Train = Fold 1** (2,656 patches), **Val = Fold 2** (2,523 patches), **T
 | `StandardScaler → PCA(0.95) → Exact RBF SVC (20k strat)` | 5.3 s | 0.8815 | 0.7550 | 80.0% |
 | **`StandardScaler → PCA(0.95) → Nystroem(1500, γ=0.02) → LinearSVC(C=5.0)`** | 55.1 s | **0.8915** | **0.7630** | **81.5%** |
 
-**Final Test Evaluation (Fold 3 — Oracle GT vs Full End-to-End):**
+**Final Test Evaluation (Fold 3 — Fold 1 vs. Fold 1+2 120-epoch Colab Pro End-to-End):**
 | Evaluation Mode | Accuracy | Precision | Recall | F1 | ROC-AUC | Panoptic Quality |
 |---|---:|---:|---:|---:|---:|---:|
-| **Binary — Oracle (GT masks, 66,405 nuclei)** | 81.1% | 0.7713 | 0.7915 | 0.7813 | 0.8886 | — |
-| **Binary — End-to-End (StarDist masks, 52,998 matched)** | **82.2%** | 0.7773 | **0.8209** | **0.7985** | **0.9016** | **Mean Binary PQ = 0.5504** (`Neo: 0.548`, `Non-Neo: 0.553`) |
-| **5-Class Bonus — Oracle (GT masks)** | 69.2% | — | — | Macro **0.6198** / Weighted 0.6985 | — | — |
-| **5-Class Bonus — End-to-End (StarDist masks)** | 70.4% | — | — | Macro 0.6128 / Weighted 0.7079 | — | **`mPQ = 0.4056`** |
+| Binary — Oracle GT (Fold 1 train, 66,405 nuclei) | 81.1% | 0.7713 | 0.7915 | 0.7813 | 0.8886 | — |
+| Binary — End-to-End (Fold 1, 52,998 matched) | 82.2% | 0.7773 | 0.8209 | 0.7985 | 0.9016 | Mean Binary PQ = 0.5504 |
+| **Binary — End-to-End (Fold 1+2 120ep, 53,739 matched)** | **82.4%** | **0.7797** | **0.8213** | **0.8000** | **0.9036** | **Mean Binary PQ = 0.5652** (`Neo: 0.559`, `Non-Neo: 0.571`) |
+| 5-Class Bonus — End-to-End (Fold 1, 35ep) | 70.4% | — | — | Macro 0.6128 / Weighted 0.7079 | — | `mPQ = 0.4056` |
+| **5-Class Bonus — End-to-End (Fold 1+2, 120ep)** | **71.1%** | — | — | **Macro 0.6225 / Weighted 0.7155** | — | **`mPQ = 0.4234`** |
 
-**5-Class Per-Class Breakdown (Oracle Test Fold 3 / End-to-End PQ):**
-- **Neoplastic** (`n=28,379`): F1 = `0.771` | E2E PQ = `0.544`
-- **Inflammatory** (`n=10,792`): F1 = `0.685` | E2E PQ = `0.514`
-- **Connective** (`n=17,365`): F1 = `0.646` | E2E PQ = `0.379`
-- **Epithelial** (`n=8,820`): F1 = `0.626` | E2E PQ = `0.425`
-- **Dead** (`n=1,049`, 1.5% of dataset): F1 = `0.371` | E2E PQ = `0.166`
+**5-Class Per-Class End-to-End PQ (Fold 1+2 120ep on Test Fold 3):**
+- **Neoplastic**: `0.5535` | **Inflammatory**: `0.5361` | **Epithelial**: `0.4438` | **Connective**: `0.4060` | **Dead** (1.5% of dataset): `0.1777`
+
+### Additional Scientific Audits (QC, Variability & Pathomics Ablation)
+- **Blood / Erythrocyte Robustness**: Only **110 / 62,745 (`0.18%`)** predicted nuclei are false positives inside blood/eosin-dominant regions, and blood-rich patches (`>=5%`) achieve `bPQ = 0.6844` vs `0.6589` on low-blood patches.
+- **Blur Robustness (Laplacian Variance)**: `bPQ = 0.6760` on sharpest quartile (`Q4`) vs `0.6637` on blurriest quartile (`Q1`) — only `-1.23 pts` degradation.
+- **Dataset Variability**: **60.5%–81.7%** of RGB variance across all 7,901 patches is within-organ (reflecting multi-patient and multi-center diversity across 19 organs).
+- **Pathomics 5-Family Ablation (Fold 1 → Test Fold 3)**: Every family contributes positively (`Full 51`: ROC-AUC `0.8862` vs best single family `Perinuclear Ring`: `0.7774`). Leave-One-Family-Out drops: w/o **Perinuclear Ring** (`-2.72 pts`), w/o **Chromatin Texture** (`-1.89 pts`), w/o **Spatial Context** (`-1.65 pts`), w/o **Color & H&E** (`-1.17 pts`), w/o **Morphology** (`-0.95 pts`).
